@@ -4,7 +4,7 @@ from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite, pm_narrow_uint
 from tinygrad.renderer.wgsl import packed_load, packed_store, is_packed, _packed_size, is_nan, packed_rmw
-from tinygrad.helpers import Target
+from tinygrad.helpers import Target, suppress_finalizing
 from tinygrad.runtime.support import c
 
 glsl_matcher = PatternMatcher([
@@ -77,23 +77,31 @@ class GLSLRenderer(CStyleLanguage):
 
   def buf_map(self, u:UOp) -> str: return "uint" if is_packed(u) else self.type_map[u.dtype]
 
+  glsl_version = "#version 430"
+  ssbo_prefix = ""
+  use_push_constants = False
+
   def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str,tuple[UOp,bool]]], uops:list[UOp], prefix=None) -> str:
     local_size = [u.src[0].ssimplify() for u in sorted([u for u in uops if u.op is Ops.SPECIAL and u.arg[0] == 'l'], key=lambda u: u.arg)]
     local_size = local_size + [1] * (3 - len(local_size))
     external_local_bufs = [line.lstrip() for line in kernel if line.lstrip().startswith("shared ")]
     kernel[:] = [line for line in kernel if not line.lstrip().startswith("shared ")]
-    prg = "#version 430\n"
+    prg = f"{self.glsl_version}\n"
     prg += f"layout(local_size_x={local_size[0]}, local_size_y={local_size[1]}, local_size_z={local_size[2]}) in;\n"
     prg += "const float INFINITY = uintBitsToFloat(0x7f800000u);\n"
     prg += "const float NAN = uintBitsToFloat(0x7fc00000u);\n"
     binding = 0
-    decls = []
+    decls, push_consts = [], []
     for name, (u, _) in bufs:
       if u.addrspace == AddrSpace.GLOBAL:
-        decls.append(f"layout(std430, binding={binding}) buffer B_{binding} {{ {self.buf_map(u)} {name}[]; }};")
+        decls.append(f"layout(std430, {self.ssbo_prefix}binding={binding}) buffer B_{binding} {{ {self.buf_map(u)} {name}[]; }};")
         binding += 1
+      elif self.use_push_constants:
+        push_consts.append(f"  {self.buf_map(u)} {name};")
       else:
         decls.append(f"uniform {self.buf_map(u)} {name};")
+    if push_consts:
+      decls.append("layout(push_constant) uniform PushConstants {\n" + "\n".join(push_consts) + "\n};")
     prg += "\n".join(external_local_bufs + decls)
     prg += "\nvoid main() {\n" + "\n".join(kernel) + "\n}"
     return prg
@@ -136,30 +144,16 @@ class VKCompiler(Compiler):
     finally:
       self.sc.shaderc_result_release(res)
 
+  @suppress_finalizing
+  def __del__(self):
+    if hasattr(self, "opts"): self.sc.shaderc_compile_options_release(self.opts)
+    if hasattr(self, "comp"): self.sc.shaderc_compiler_release(self.comp)
+
 class VKRenderer(GLSLRenderer):
+  glsl_version = "#version 450"
+  ssbo_prefix = "set=0, "
+  use_push_constants = True
+
   def __init__(self, target:Target):
     super().__init__(target)
     self.compiler = VKCompiler()
-
-  def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str,tuple[UOp,bool]]], uops:list[UOp], prefix=None) -> str:
-    local_size = [u.src[0].ssimplify() for u in sorted([u for u in uops if u.op is Ops.SPECIAL and u.arg[0] == 'l'], key=lambda u: u.arg)]
-    local_size = local_size + [1] * (3 - len(local_size))
-    external_local_bufs = [line.lstrip() for line in kernel if line.lstrip().startswith("shared ")]
-    kernel[:] = [line for line in kernel if not line.lstrip().startswith("shared ")]
-    prg = "#version 450\n"
-    prg += f"layout(local_size_x={local_size[0]}, local_size_y={local_size[1]}, local_size_z={local_size[2]}) in;\n"
-    prg += "const float INFINITY = uintBitsToFloat(0x7f800000u);\n"
-    prg += "const float NAN = uintBitsToFloat(0x7fc00000u);\n"
-    binding = 0
-    decls, push_consts = [], []
-    for name, (u, _) in bufs:
-      if u.addrspace == AddrSpace.GLOBAL:
-        decls.append(f"layout(std430, set=0, binding={binding}) buffer B_{binding} {{ {self.buf_map(u)} {name}[]; }};")
-        binding += 1
-      else:
-        push_consts.append(f"  {self.buf_map(u)} {name};")
-    if push_consts:
-      decls.append("layout(push_constant) uniform PushConstants {\n" + "\n".join(push_consts) + "\n};")
-    prg += "\n".join(external_local_bufs + decls)
-    prg += "\nvoid main() {\n" + "\n".join(kernel) + "\n}"
-    return prg

@@ -159,7 +159,8 @@ class GLProgram(Program['GLDevice']):
         self.uniforms[i] = gl.glGetUniformLocation(self.prg, u_name.encode())
 
   @suppress_finalizing
-  def __del__(self): self.dev.gl.glDeleteProgram(self.prg)
+  def __del__(self):
+    if hasattr(self, "prg"): self.dev.gl.glDeleteProgram(self.prg)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw) -> float|None:
     gl = self.dev.gl

@@ -287,14 +287,16 @@ class VKProgram(Program['VKDevice']):
   @suppress_finalizing
   def __del__(self):
     vk = self.dev.vk
-    vk.vkFreeDescriptorSets(self.dev.vk_dev, self.dev.desc_pool, 1, ctypes.byref(self.desc_set))
-    vk.vkDestroyPipeline(self.dev.vk_dev, self.pipeline, None)
-    vk.vkDestroyPipelineLayout(self.dev.vk_dev, self.pipe_layout, None)
-    vk.vkDestroyDescriptorSetLayout(self.dev.vk_dev, self.dsl, None)
-    vk.vkDestroyShaderModule(self.dev.vk_dev, self.shader, None)
+    if self.dev.in_flight: self.dev.synchronize()
+    if hasattr(self, "desc_set"): vk.vkFreeDescriptorSets(self.dev.vk_dev, self.dev.desc_pool, 1, ctypes.byref(self.desc_set))
+    if hasattr(self, "pipeline"): vk.vkDestroyPipeline(self.dev.vk_dev, self.pipeline, None)
+    if hasattr(self, "pipe_layout"): vk.vkDestroyPipelineLayout(self.dev.vk_dev, self.pipe_layout, None)
+    if hasattr(self, "dsl"): vk.vkDestroyDescriptorSetLayout(self.dev.vk_dev, self.dsl, None)
+    if hasattr(self, "shader"): vk.vkDestroyShaderModule(self.dev.vk_dev, self.shader, None)
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw) -> float|None:
     vk, dev = self.dev.vk, self.dev
+    if dev.in_flight: dev.synchronize()
     bufs = [arg for (_, a, _, _), arg in zip(self.signature, args) if a is not AddrSpace.ALU]
     if bufs:
       buf_infos = (VkDescriptorBufferInfo * len(bufs))(*[VkDescriptorBufferInfo(b[0], 0, b[3]) for b in bufs])
@@ -326,9 +328,10 @@ class VKProgram(Program['VKDevice']):
     _vk_check(vk.vkResetFences(dev.vk_dev, 1, ctypes.byref(dev.fence)), "vkResetFences")
     submit = VkSubmitInfo(4, None, 0, None, None, 1, ctypes.pointer(dev.cmd_buf), 0, None)
     _vk_check(vk.vkQueueSubmit(dev.queue, 1, ctypes.byref(submit), dev.fence), "vkQueueSubmit")
-    _vk_check(vk.vkWaitForFences(dev.vk_dev, 1, ctypes.byref(dev.fence), 1, 0xFFFFFFFFFFFFFFFF), "vkWaitForFences")
+    dev.in_flight = True
 
     if wait:
+      dev.synchronize()
       ts = (ctypes.c_uint64 * 2)()
       _vk_check(vk.vkGetQueryPoolResults(dev.vk_dev, dev.query_pool, 0, 2, ctypes.sizeof(ts), ts, 8,
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults")
@@ -365,6 +368,7 @@ class VKAllocator(Allocator['VKDevice']):
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     vk, dev = self.dev.vk, self.dev
+    if dev.in_flight: dev.synchronize()
     buf, mem, _, _ = storage.buf
     vk.vkUnmapMemory(dev.vk_dev, mem)
     vk.vkDestroyBuffer(dev.vk_dev, buf, None)
@@ -396,8 +400,8 @@ class VKDevice(Compiled):
 
     props_buf = (ctypes.c_uint32 * 256)()
     vk.vkGetPhysicalDeviceProperties(self.phys_dev, props_buf)
-    # timestampPeriod is at offset 292 + 92*4 = 660 bytes? Let's read float at byte offset 292 + ...
-    self.timestamp_period = 1.0
+    self.timestamp_period = struct.unpack("<f", bytes(props_buf)[716:720])[0] or 1.0
+    self.in_flight = False
 
     self.mem_props = VkPhysicalDeviceMemoryProperties()
     vk.vkGetPhysicalDeviceMemoryProperties(self.phys_dev, ctypes.byref(self.mem_props))
@@ -447,7 +451,10 @@ class VKDevice(Compiled):
           return i
     raise RuntimeError("No suitable host-visible Vulkan memory type found")
 
-  def synchronize(self, timeout:int|None=None): _vk_check(self.vk.vkDeviceWaitIdle(self.vk_dev), "vkDeviceWaitIdle")
+  def synchronize(self, timeout:int|None=None):
+    if self.in_flight:
+      _vk_check(self.vk.vkWaitForFences(self.vk_dev, 1, ctypes.byref(self.fence), 1, 0xFFFFFFFFFFFFFFFF), "vkWaitForFences")
+      self.in_flight = False
 
   def finalize(self):
     super().finalize()
