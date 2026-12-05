@@ -400,7 +400,7 @@ class VKDevice(Compiled):
 
     props_buf = (ctypes.c_uint32 * 256)()
     vk.vkGetPhysicalDeviceProperties(self.phys_dev, props_buf)
-    self.timestamp_period = struct.unpack("<f", bytes(props_buf)[716:720])[0] or 1.0
+    self.timestamp_period = struct.unpack("<f", bytes(props_buf)[720:724])[0] or 1.0
     self.in_flight = False
 
     self.mem_props = VkPhysicalDeviceMemoryProperties()
