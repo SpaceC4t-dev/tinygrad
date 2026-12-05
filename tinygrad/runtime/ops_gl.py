@@ -121,8 +121,8 @@ class _GL:
 @functools.cache
 def _get_gl() -> _GL: return _GL()
 
-class ModernGLProgram(Program['ModernGLDevice']):
-  def __init__(self, dev:'ModernGLDevice', obj:TinyELF, links=None):
+class GLProgram(Program['GLDevice']):
+  def __init__(self, dev:'GLDevice', obj:TinyELF, links=None):
     self.dev, self.name, self.signature = dev, obj.name, obj.signature
     gl = dev.gl
     shader = gl.glCreateShader(GL_COMPUTE_SHADER)
@@ -190,7 +190,7 @@ class ModernGLProgram(Program['ModernGLDevice']):
     gl.glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT)
     return None
 
-class ModernGLAllocator(Allocator['ModernGLDevice']):
+class GLAllocator(Allocator['GLDevice']):
   def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
     gl = self.dev.gl
     buf = ctypes.c_uint()
@@ -213,10 +213,10 @@ class ModernGLAllocator(Allocator['ModernGLDevice']):
   def _free(self, storage:BufferStorage, options:BufferSpec):
     self.dev.gl.glDeleteBuffers(1, ctypes.byref(ctypes.c_uint(storage.buf)))
 
-class ModernGLDevice(Compiled):
+class GLDevice(Compiled):
   renderers = [GLSLRenderer]
   def __init__(self, device:str):
     self.gl = _get_gl()
-    super().__init__(device, ModernGLAllocator(self), ModernGLProgram)
+    super().__init__(device, GLAllocator(self), GLProgram)
 
   def synchronize(self, timeout:int|None=None): self.gl.glFinish()

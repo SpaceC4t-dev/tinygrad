@@ -4,8 +4,8 @@ from tinygrad import Tensor, Device, dtypes
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import UOp
 
-@unittest.skipUnless(Device.DEFAULT == "MODERNGL", "testing MODERNGL backend")
-class TestModernGL(unittest.TestCase):
+@unittest.skipUnless(Device.DEFAULT == "GL", "testing GL backend")
+class TestGL(unittest.TestCase):
   def test_basic_ops(self):
     a = Tensor([1.0, 2.0, -3.5, 4.25])
     b = Tensor([0.5, -1.0, 2.0, 8.0])
