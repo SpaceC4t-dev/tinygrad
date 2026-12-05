@@ -1,7 +1,11 @@
+import ctypes
 from tinygrad.dtype import DType, dtypes, truncate, AddrSpace
 from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
+from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite, pm_narrow_uint
 from tinygrad.renderer.wgsl import packed_load, packed_store, is_packed, _packed_size, is_nan, packed_rmw
+from tinygrad.helpers import Target
+from tinygrad.runtime.support import c
 
 glsl_matcher = PatternMatcher([
   (UPat((Ops.CMPLT, Ops.XOR), src=(UPat(name="a", dtype=dtypes.bool), UPat.var("b")), name="c"),
@@ -96,3 +100,66 @@ class GLSLRenderer(CStyleLanguage):
 
   def supported_dtypes(self):
     return {dtypes.bool, dtypes.char, dtypes.uchar, dtypes.short, dtypes.ushort, dtypes.int32, dtypes.uint32, dtypes.float}
+
+class VKCompiler(Compiler):
+  def __init__(self):
+    super().__init__("compile_vk")
+    self.sc = c.DLL('shaderc_shared', 'shaderc_shared')
+    self.sc.shaderc_compiler_initialize.restype = ctypes.c_void_p
+    self.sc.shaderc_compile_options_initialize.restype = ctypes.c_void_p
+    self.sc.shaderc_compile_options_set_optimization_level.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    self.sc.shaderc_compile_into_spv.restype = ctypes.c_void_p
+    self.sc.shaderc_compile_into_spv.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int,
+                                                 ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p]
+    self.sc.shaderc_result_get_compilation_status.restype = ctypes.c_int
+    self.sc.shaderc_result_get_compilation_status.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_result_get_length.restype = ctypes.c_size_t
+    self.sc.shaderc_result_get_length.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_result_get_bytes.restype = ctypes.c_void_p
+    self.sc.shaderc_result_get_bytes.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_result_get_error_message.restype = ctypes.c_char_p
+    self.sc.shaderc_result_get_error_message.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_result_release.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_compile_options_release.argtypes = [ctypes.c_void_p]
+    self.sc.shaderc_compiler_release.argtypes = [ctypes.c_void_p]
+    self.comp = self.sc.shaderc_compiler_initialize()
+    self.opts = self.sc.shaderc_compile_options_initialize()
+    self.sc.shaderc_compile_options_set_optimization_level(self.opts, 2)  # shaderc_optimization_level_performance
+
+  def compile(self, src:str) -> bytes:
+    src_b = src.encode()
+    res = self.sc.shaderc_compile_into_spv(self.comp, src_b, len(src_b), 2, b"shader.comp", b"main", self.opts)
+    try:
+      if self.sc.shaderc_result_get_compilation_status(res) != 0:
+        raise CompileError(self.sc.shaderc_result_get_error_message(res).decode())
+      return ctypes.string_at(self.sc.shaderc_result_get_bytes(res), self.sc.shaderc_result_get_length(res))
+    finally:
+      self.sc.shaderc_result_release(res)
+
+class VKRenderer(GLSLRenderer):
+  def __init__(self, target:Target):
+    super().__init__(target)
+    self.compiler = VKCompiler()
+
+  def render_kernel(self, function_name:str, kernel:list[str], bufs:list[tuple[str,tuple[UOp,bool]]], uops:list[UOp], prefix=None) -> str:
+    local_size = [u.src[0].ssimplify() for u in sorted([u for u in uops if u.op is Ops.SPECIAL and u.arg[0] == 'l'], key=lambda u: u.arg)]
+    local_size = local_size + [1] * (3 - len(local_size))
+    external_local_bufs = [line.lstrip() for line in kernel if line.lstrip().startswith("shared ")]
+    kernel[:] = [line for line in kernel if not line.lstrip().startswith("shared ")]
+    prg = "#version 450\n"
+    prg += f"layout(local_size_x={local_size[0]}, local_size_y={local_size[1]}, local_size_z={local_size[2]}) in;\n"
+    prg += "const float INFINITY = uintBitsToFloat(0x7f800000u);\n"
+    prg += "const float NAN = uintBitsToFloat(0x7fc00000u);\n"
+    binding = 0
+    decls, push_consts = [], []
+    for name, (u, _) in bufs:
+      if u.addrspace == AddrSpace.GLOBAL:
+        decls.append(f"layout(std430, set=0, binding={binding}) buffer B_{binding} {{ {self.buf_map(u)} {name}[]; }};")
+        binding += 1
+      else:
+        push_consts.append(f"  {self.buf_map(u)} {name};")
+    if push_consts:
+      decls.append("layout(push_constant) uniform PushConstants {\n" + "\n".join(push_consts) + "\n};")
+    prg += "\n".join(external_local_bufs + decls)
+    prg += "\nvoid main() {\n" + "\n".join(kernel) + "\n}"
+    return prg

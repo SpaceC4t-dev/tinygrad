@@ -144,7 +144,7 @@ pm_no_views = PatternMatcher([
         src=(UPat(GroupOp.Defines|{Ops.AFTER, Ops.UNSHARD, Ops.MSTACK}),), allow_any_len=True), lambda v: v.src[0]),
 ])
 
-DEVICE_MAX_BUFS = {"WEBGPU": 8, "GL": 8} # TODO: get from device?
+DEVICE_MAX_BUFS = {"WEBGPU": 8, "GL": 8, "VK": 8} # TODO: get from device?
 @dataclass
 class LimitBufsContext:
   buf_cache: dict[UOp, frozenset[UOp]] = field(default_factory=dict)
