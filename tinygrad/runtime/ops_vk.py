@@ -17,7 +17,6 @@ VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2
 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4
 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7
 VK_SHADER_STAGE_COMPUTE_BIT = 0x20
-VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT = 0x1
 VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x2
 VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x1
 VK_PIPELINE_BIND_POINT_COMPUTE = 1
@@ -26,6 +25,11 @@ VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x2000
 VK_QUERY_TYPE_TIMESTAMP = 2
 VK_QUERY_RESULT_64_BIT = 0x1
 VK_QUERY_RESULT_WAIT_BIT = 0x2
+VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800
+VK_PIPELINE_STAGE_HOST_BIT = 0x4000
+VK_ACCESS_SHADER_READ_BIT = 0x20
+VK_ACCESS_SHADER_WRITE_BIT = 0x40
+VK_ACCESS_HOST_READ_BIT = 0x2000
 
 # Vulkan structures
 class VkApplicationInfo(ctypes.Structure):
@@ -155,6 +159,9 @@ class VkQueryPoolCreateInfo(ctypes.Structure):
   _fields_ = [("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p), ("flags", ctypes.c_uint32),
               ("queryType", ctypes.c_uint32), ("queryCount", ctypes.c_uint32), ("pipelineStatistics", ctypes.c_uint32)]
 
+class VkMemoryBarrier(ctypes.Structure):
+  _fields_ = [("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p), ("srcAccessMask", ctypes.c_uint32), ("dstAccessMask", ctypes.c_uint32)]
+
 def _vk_check(res:int, msg:str="Vulkan error"):
   if res != 0: raise RuntimeError(f"{msg}: {res}")
 
@@ -210,8 +217,7 @@ class _VK:
     self.vkDestroyDescriptorPool = fn('vkDestroyDescriptorPool', None, ctypes.c_void_p, VkHandle, ctypes.c_void_p)
     self.vkAllocateDescriptorSets = fn('vkAllocateDescriptorSets', ctypes.c_int, ctypes.c_void_p,
                                        ctypes.POINTER(VkDescriptorSetAllocateInfo), ctypes.POINTER(VkHandle))
-    self.vkFreeDescriptorSets = fn('vkFreeDescriptorSets', ctypes.c_int, ctypes.c_void_p, VkHandle,
-                                   ctypes.c_uint32, ctypes.POINTER(VkHandle))
+    self.vkResetDescriptorPool = fn('vkResetDescriptorPool', ctypes.c_int, ctypes.c_void_p, VkHandle, ctypes.c_uint32)
     self.vkUpdateDescriptorSets = fn('vkUpdateDescriptorSets', None, ctypes.c_void_p, ctypes.c_uint32,
                                      ctypes.POINTER(VkWriteDescriptorSet), ctypes.c_uint32, ctypes.c_void_p)
     self.vkCreateCommandPool = fn('vkCreateCommandPool', ctypes.c_int, ctypes.c_void_p,
@@ -227,6 +233,9 @@ class _VK:
                                       ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(VkHandle), ctypes.c_uint32, ctypes.c_void_p)
     self.vkCmdPushConstants = fn('vkCmdPushConstants', None, ctypes.c_void_p, VkHandle, ctypes.c_uint32,
                                  ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+    self.vkCmdPipelineBarrier = fn('vkCmdPipelineBarrier', None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                                   ctypes.c_uint32, ctypes.POINTER(VkMemoryBarrier), ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                   ctypes.c_void_p)
     self.vkCmdDispatch = fn('vkCmdDispatch', None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
     self.vkQueueSubmit = fn('vkQueueSubmit', ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
                             ctypes.POINTER(VkSubmitInfo), VkHandle)
@@ -243,6 +252,26 @@ class _VK:
     self.vkCmdWriteTimestamp = fn('vkCmdWriteTimestamp', None, ctypes.c_void_p, ctypes.c_uint32, VkHandle, ctypes.c_uint32)
     self.vkGetQueryPoolResults = fn('vkGetQueryPoolResults', ctypes.c_int, ctypes.c_void_p, VkHandle, ctypes.c_uint32,
                                     ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint32)
+
+# launches recorded into one command buffer before it is submitted
+VK_MAX_BATCH = 64
+# storage buffers per kernel are capped by DEVICE_MAX_BUFS, leave headroom
+VK_MAX_BUFS_PER_LAUNCH = 16
+
+class _VKFrame:
+  """One command buffer with its fence and descriptor pool. The device cycles through these so the CPU records while the GPU runs."""
+  def __init__(self, dev:'VKDevice'):
+    vk = dev.vk
+    cb_info = VkCommandBufferAllocateInfo(40, None, dev.cmd_pool, 0, 1)
+    self.cmd_buf = ctypes.c_void_p()
+    _vk_check(vk.vkAllocateCommandBuffers(dev.vk_dev, ctypes.byref(cb_info), ctypes.byref(self.cmd_buf)), "vkAllocateCommandBuffers")
+    self.fence = VkHandle()
+    _vk_check(vk.vkCreateFence(dev.vk_dev, ctypes.byref(VkFenceCreateInfo(8, None, 0)), None, ctypes.byref(self.fence)), "vkCreateFence")
+    pool_size = VkDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_MAX_BATCH * VK_MAX_BUFS_PER_LAUNCH)
+    dp_info = VkDescriptorPoolCreateInfo(33, None, 0, VK_MAX_BATCH, 1, ctypes.pointer(pool_size))
+    self.desc_pool = VkHandle()
+    _vk_check(vk.vkCreateDescriptorPool(dev.vk_dev, ctypes.byref(dp_info), None, ctypes.byref(self.desc_pool)), "vkCreateDescriptorPool")
+    self.recording, self.submitted, self.launches = False, False, 0
 
 class VKProgram(Program['VKDevice']):
   def __init__(self, dev:'VKDevice', obj:TinyELF, links=None):
@@ -279,16 +308,11 @@ class VKProgram(Program['VKDevice']):
     self.pipeline = VkHandle()
     _vk_check(vk.vkCreateComputePipelines(dev.vk_dev, 0, 1, ctypes.byref(cp_info), None, ctypes.byref(self.pipeline)), "vkCreateComputePipelines")
 
-    # Descriptor set
-    self.desc_set = VkHandle()
-    ds_info = VkDescriptorSetAllocateInfo(34, None, dev.desc_pool, 1, ctypes.pointer(self.dsl))
-    _vk_check(vk.vkAllocateDescriptorSets(dev.vk_dev, ctypes.byref(ds_info), ctypes.byref(self.desc_set)), "vkAllocateDescriptorSets")
-
   @suppress_finalizing
   def __del__(self):
     vk = self.dev.vk
-    if self.dev.in_flight: self.dev.synchronize()
-    if hasattr(self, "desc_set"): vk.vkFreeDescriptorSets(self.dev.vk_dev, self.dev.desc_pool, 1, ctypes.byref(self.desc_set))
+    # the pipeline may be referenced by recorded or in-flight command buffers
+    self.dev.synchronize()
     if hasattr(self, "pipeline"): vk.vkDestroyPipeline(self.dev.vk_dev, self.pipeline, None)
     if hasattr(self, "pipe_layout"): vk.vkDestroyPipelineLayout(self.dev.vk_dev, self.pipe_layout, None)
     if hasattr(self, "dsl"): vk.vkDestroyDescriptorSetLayout(self.dev.vk_dev, self.dsl, None)
@@ -296,39 +320,41 @@ class VKProgram(Program['VKDevice']):
 
   def __call__(self, *args, global_size:tuple[int,int,int]=(1,1,1), local_size:tuple[int,int,int]=(1,1,1), wait=False, **kw) -> float|None:
     vk, dev = self.dev.vk, self.dev
-    if dev.in_flight: dev.synchronize()
+    # timed launches run alone so the timestamps only cover this kernel
+    if wait: dev.synchronize()
+    frame = dev.recording_frame()
     bufs = [arg for (_, a, _, _), arg in zip(self.signature, args) if a is not AddrSpace.ALU]
     if bufs:
+      # each launch gets its own descriptor set: a set bound in a pending command buffer must not be updated
+      desc_set = VkHandle()
+      ds_info = VkDescriptorSetAllocateInfo(34, None, frame.desc_pool, 1, ctypes.pointer(self.dsl))
+      _vk_check(vk.vkAllocateDescriptorSets(dev.vk_dev, ctypes.byref(ds_info), ctypes.byref(desc_set)), "vkAllocateDescriptorSets")
       buf_infos = (VkDescriptorBufferInfo * len(bufs))(*[VkDescriptorBufferInfo(b[0], 0, b[3]) for b in bufs])
       writes = (VkWriteDescriptorSet * len(bufs))(
-        *[VkWriteDescriptorSet(35, None, self.desc_set, idx, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        *[VkWriteDescriptorSet(35, None, desc_set, idx, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                                None, ctypes.pointer(buf_infos[idx]), None) for idx in range(len(bufs))]
       )
       vk.vkUpdateDescriptorSets(dev.vk_dev, len(bufs), writes, 0, None)
 
-    _vk_check(vk.vkResetCommandBuffer(dev.cmd_buf, 0), "vkResetCommandBuffer")
-    begin_info = VkCommandBufferBeginInfo(42, None, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, None)
-    _vk_check(vk.vkBeginCommandBuffer(dev.cmd_buf, ctypes.byref(begin_info)), "vkBeginCommandBuffer")
-    vk.vkCmdBindPipeline(dev.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline)
+    cmd = frame.cmd_buf
+    vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipeline)
     if bufs:
-      vk.vkCmdBindDescriptorSets(dev.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_layout, 0, 1, ctypes.byref(self.desc_set), 0, None)
+      vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_layout, 0, 1, ctypes.byref(desc_set), 0, None)
     if self.alu_sig:
       packed = b"".join(struct.pack("<f" if dt in dtypes.floats else "<I" if dt in dtypes.uints else "<i",
                                     float(args[i]) if dt in dtypes.floats else int(args[i])) for i, dt in self.alu_sig)
       pc_buf = ctypes.create_string_buffer(packed, len(packed))
-      vk.vkCmdPushConstants(dev.cmd_buf, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, len(packed), pc_buf)
+      vk.vkCmdPushConstants(cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, len(packed), pc_buf)
     if wait:
-      vk.vkCmdResetQueryPool(dev.cmd_buf, dev.query_pool, 0, 2)
-      vk.vkCmdWriteTimestamp(dev.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dev.query_pool, 0)
-    vk.vkCmdDispatch(dev.cmd_buf, *global_size)
+      vk.vkCmdResetQueryPool(cmd, dev.query_pool, 0, 2)
+      vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dev.query_pool, 0)
+    vk.vkCmdDispatch(cmd, *global_size)
     if wait:
-      vk.vkCmdWriteTimestamp(dev.cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dev.query_pool, 1)
-    _vk_check(vk.vkEndCommandBuffer(dev.cmd_buf), "vkEndCommandBuffer")
-
-    _vk_check(vk.vkResetFences(dev.vk_dev, 1, ctypes.byref(dev.fence)), "vkResetFences")
-    submit = VkSubmitInfo(4, None, 0, None, None, 1, ctypes.pointer(dev.cmd_buf), 0, None)
-    _vk_check(vk.vkQueueSubmit(dev.queue, 1, ctypes.byref(submit), dev.fence), "vkQueueSubmit")
-    dev.in_flight = True
+      vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dev.query_pool, 1)
+    # the next kernel in the batch may read what this one wrote
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                            ctypes.byref(dev.compute_barrier), 0, None, 0, None)
+    frame.launches += 1
 
     if wait:
       dev.synchronize()
@@ -336,6 +362,7 @@ class VKProgram(Program['VKDevice']):
       _vk_check(vk.vkGetQueryPoolResults(dev.vk_dev, dev.query_pool, 0, 2, ctypes.sizeof(ts), ts, 8,
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults")
       return ((ts[1] - ts[0]) * dev.timestamp_period) / 1e9
+    if frame.launches >= VK_MAX_BATCH: dev.submit()
     return None
 
 class VKAllocator(Allocator['VKDevice']):
@@ -370,7 +397,8 @@ class VKAllocator(Allocator['VKDevice']):
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
     vk, dev = self.dev.vk, self.dev
-    if dev.in_flight: dev.synchronize()
+    # the buffer may be referenced by recorded or in-flight command buffers
+    dev.synchronize()
     buf, mem, _, _ = storage.buf
     vk.vkUnmapMemory(dev.vk_dev, mem)
     vk.vkDestroyBuffer(dev.vk_dev, buf, None)
@@ -403,7 +431,6 @@ class VKDevice(Compiled):
     props_buf = (ctypes.c_uint32 * 256)()
     vk.vkGetPhysicalDeviceProperties(self.phys_dev, props_buf)
     self.timestamp_period = struct.unpack("<f", bytes(props_buf)[720:724])[0] or 1.0
-    self.in_flight = False
 
     self.mem_props = VkPhysicalDeviceMemoryProperties()
     vk.vkGetPhysicalDeviceMemoryProperties(self.phys_dev, ctypes.byref(self.mem_props))
@@ -422,22 +449,15 @@ class VKDevice(Compiled):
     self.queue = ctypes.c_void_p()
     vk.vkGetDeviceQueue(self.vk_dev, self.q_family, 0, ctypes.byref(self.queue))
 
-    pool_size = VkDescriptorPoolSize(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 65536)
-    dp_info = VkDescriptorPoolCreateInfo(33, None, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, 4096, 1, ctypes.pointer(pool_size))
-    self.desc_pool = VkHandle()
-    _vk_check(vk.vkCreateDescriptorPool(self.vk_dev, ctypes.byref(dp_info), None, ctypes.byref(self.desc_pool)), "vkCreateDescriptorPool")
-
     cp_info = VkCommandPoolCreateInfo(39, None, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, self.q_family)
     self.cmd_pool = VkHandle()
     _vk_check(vk.vkCreateCommandPool(self.vk_dev, ctypes.byref(cp_info), None, ctypes.byref(self.cmd_pool)), "vkCreateCommandPool")
 
-    cb_info = VkCommandBufferAllocateInfo(40, None, self.cmd_pool, 0, 1)
-    self.cmd_buf = ctypes.c_void_p()
-    _vk_check(vk.vkAllocateCommandBuffers(self.vk_dev, ctypes.byref(cb_info), ctypes.byref(self.cmd_buf)), "vkAllocateCommandBuffers")
-
-    f_info = VkFenceCreateInfo(8, None, 0)
-    self.fence = VkHandle()
-    _vk_check(vk.vkCreateFence(self.vk_dev, ctypes.byref(f_info), None, ctypes.byref(self.fence)), "vkCreateFence")
+    self.frames = [_VKFrame(self) for _ in range(2)]
+    self.frame_idx = 0
+    self.compute_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+    # makes kernel writes visible to the host before the fence signals
+    self.host_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT)
 
     qp_info = VkQueryPoolCreateInfo(11, None, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0)
     self.query_pool = VkHandle()
@@ -453,17 +473,48 @@ class VKDevice(Compiled):
           return i
     raise RuntimeError("No suitable host-visible Vulkan memory type found")
 
+  def _wait(self, frame:_VKFrame):
+    if frame.submitted:
+      _vk_check(self.vk.vkWaitForFences(self.vk_dev, 1, ctypes.byref(frame.fence), 1, 0xFFFFFFFFFFFFFFFF), "vkWaitForFences")
+      _vk_check(self.vk.vkResetFences(self.vk_dev, 1, ctypes.byref(frame.fence)), "vkResetFences")
+      frame.submitted = False
+
+  def recording_frame(self) -> _VKFrame:
+    frame = self.frames[self.frame_idx]
+    if not frame.recording:
+      # reuse the frame only after the GPU is done with its command buffer and descriptor sets
+      self._wait(frame)
+      _vk_check(self.vk.vkResetDescriptorPool(self.vk_dev, frame.desc_pool, 0), "vkResetDescriptorPool")
+      _vk_check(self.vk.vkResetCommandBuffer(frame.cmd_buf, 0), "vkResetCommandBuffer")
+      begin_info = VkCommandBufferBeginInfo(42, None, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, None)
+      _vk_check(self.vk.vkBeginCommandBuffer(frame.cmd_buf, ctypes.byref(begin_info)), "vkBeginCommandBuffer")
+      frame.recording, frame.launches = True, 0
+    return frame
+
+  def submit(self):
+    frame = self.frames[self.frame_idx]
+    if not frame.recording or frame.launches == 0: return
+    vk = self.vk
+    vk.vkCmdPipelineBarrier(frame.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                            ctypes.byref(self.host_barrier), 0, None, 0, None)
+    _vk_check(vk.vkEndCommandBuffer(frame.cmd_buf), "vkEndCommandBuffer")
+    submit = VkSubmitInfo(4, None, 0, None, None, 1, ctypes.pointer(frame.cmd_buf), 0, None)
+    _vk_check(vk.vkQueueSubmit(self.queue, 1, ctypes.byref(submit), frame.fence), "vkQueueSubmit")
+    frame.recording, frame.submitted = False, True
+    self.frame_idx = (self.frame_idx + 1) % len(self.frames)
+
   def synchronize(self, timeout:int|None=None):
-    if self.in_flight:
-      _vk_check(self.vk.vkWaitForFences(self.vk_dev, 1, ctypes.byref(self.fence), 1, 0xFFFFFFFFFFFFFFFF), "vkWaitForFences")
-      self.in_flight = False
+    self.submit()
+    for frame in self.frames: self._wait(frame)
 
   def finalize(self):
+    self.synchronize()
     super().finalize()
     vk = self.vk
     vk.vkDestroyQueryPool(self.vk_dev, self.query_pool, None)
-    vk.vkDestroyFence(self.vk_dev, self.fence, None)
+    for frame in self.frames:
+      vk.vkDestroyFence(self.vk_dev, frame.fence, None)
+      vk.vkDestroyDescriptorPool(self.vk_dev, frame.desc_pool, None)
     vk.vkDestroyCommandPool(self.vk_dev, self.cmd_pool, None)
-    vk.vkDestroyDescriptorPool(self.vk_dev, self.desc_pool, None)
     vk.vkDestroyDevice(self.vk_dev, None)
     vk.vkDestroyInstance(self.instance, None)
