@@ -1,4 +1,4 @@
-import ctypes, struct, collections
+import ctypes, struct, collections, time
 from tinygrad.device import BufferStorage, Compiled, Allocator, BufferSpec, Program
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import AddrSpace, dtypes
@@ -6,6 +6,7 @@ from tinygrad.renderer.glsl import VKRenderer
 from tinygrad.helpers import round_up, suppress_finalizing, from_mv, getenv, unwrap
 from tinygrad.runtime.support import c
 from tinygrad.runtime.support.memory import TLSFAllocator
+from tinygrad.codegen.rangeify import DEVICE_MAX_BUFS
 
 VkHandle = ctypes.c_uint64
 
@@ -69,6 +70,69 @@ class VkDeviceCreateInfo(ctypes.Structure):
               ("enabledLayerCount", ctypes.c_uint32), ("ppEnabledLayerNames", ctypes.POINTER(ctypes.c_char_p)),
               ("enabledExtensionCount", ctypes.c_uint32), ("ppEnabledExtensionNames", ctypes.POINTER(ctypes.c_char_p)),
               ("pEnabledFeatures", ctypes.c_void_p)]
+
+class VkPhysicalDeviceLimits(ctypes.Structure):
+  _fields_ = [("maxImageDimension1D", ctypes.c_uint32), ("maxImageDimension2D", ctypes.c_uint32), ("maxImageDimension3D", ctypes.c_uint32),
+              ("maxImageDimensionCube", ctypes.c_uint32), ("maxImageArrayLayers", ctypes.c_uint32),
+              ("maxTexelBufferElements", ctypes.c_uint32), ("maxUniformBufferRange", ctypes.c_uint32),
+              ("maxStorageBufferRange", ctypes.c_uint32), ("maxPushConstantsSize", ctypes.c_uint32),
+              ("maxMemoryAllocationCount", ctypes.c_uint32), ("maxSamplerAllocationCount", ctypes.c_uint32),
+              ("bufferImageGranularity", ctypes.c_uint64), ("sparseAddressSpaceSize", ctypes.c_uint64),
+              ("maxBoundDescriptorSets", ctypes.c_uint32), ("maxPerStageDescriptorSamplers", ctypes.c_uint32),
+              ("maxPerStageDescriptorUniformBuffers", ctypes.c_uint32), ("maxPerStageDescriptorStorageBuffers", ctypes.c_uint32),
+              ("maxPerStageDescriptorSampledImages", ctypes.c_uint32), ("maxPerStageDescriptorStorageImages", ctypes.c_uint32),
+              ("maxPerStageDescriptorInputAttachments", ctypes.c_uint32), ("maxPerStageResources", ctypes.c_uint32),
+              ("maxDescriptorSetSamplers", ctypes.c_uint32), ("maxDescriptorSetUniformBuffers", ctypes.c_uint32),
+              ("maxDescriptorSetUniformBuffersDynamic", ctypes.c_uint32), ("maxDescriptorSetStorageBuffers", ctypes.c_uint32),
+              ("maxDescriptorSetStorageBuffersDynamic", ctypes.c_uint32), ("maxDescriptorSetSampledImages", ctypes.c_uint32),
+              ("maxDescriptorSetStorageImages", ctypes.c_uint32), ("maxDescriptorSetInputAttachments", ctypes.c_uint32),
+              ("maxVertexInputAttributes", ctypes.c_uint32), ("maxVertexInputBindings", ctypes.c_uint32),
+              ("maxVertexInputAttributeOffset", ctypes.c_uint32), ("maxVertexInputBindingStride", ctypes.c_uint32),
+              ("maxVertexOutputComponents", ctypes.c_uint32), ("maxTessellationGenerationLevel", ctypes.c_uint32),
+              ("maxTessellationPatchSize", ctypes.c_uint32), ("maxTessellationControlPerVertexInputComponents", ctypes.c_uint32),
+              ("maxTessellationControlPerVertexOutputComponents", ctypes.c_uint32),
+              ("maxTessellationControlPerPatchOutputComponents", ctypes.c_uint32),
+              ("maxTessellationControlTotalOutputComponents", ctypes.c_uint32), ("maxTessellationEvaluationInputComponents", ctypes.c_uint32),
+              ("maxTessellationEvaluationOutputComponents", ctypes.c_uint32), ("maxGeometryShaderInvocations", ctypes.c_uint32),
+              ("maxGeometryInputComponents", ctypes.c_uint32), ("maxGeometryOutputComponents", ctypes.c_uint32),
+              ("maxGeometryOutputVertices", ctypes.c_uint32), ("maxGeometryTotalOutputComponents", ctypes.c_uint32),
+              ("maxFragmentInputComponents", ctypes.c_uint32), ("maxFragmentOutputAttachments", ctypes.c_uint32),
+              ("maxFragmentDualSrcAttachments", ctypes.c_uint32), ("maxFragmentCombinedOutputResources", ctypes.c_uint32),
+              ("maxComputeSharedMemorySize", ctypes.c_uint32), ("maxComputeWorkGroupCount", ctypes.c_uint32 * 3),
+              ("maxComputeWorkGroupInvocations", ctypes.c_uint32), ("maxComputeWorkGroupSize", ctypes.c_uint32 * 3),
+              ("subPixelPrecisionBits", ctypes.c_uint32), ("subTexelPrecisionBits", ctypes.c_uint32), ("mipmapPrecisionBits", ctypes.c_uint32),
+              ("maxDrawIndexedIndexValue", ctypes.c_uint32), ("maxDrawIndirectCount", ctypes.c_uint32), ("maxSamplerLodBias", ctypes.c_float),
+              ("maxSamplerAnisotropy", ctypes.c_float), ("maxViewports", ctypes.c_uint32), ("maxViewportDimensions", ctypes.c_uint32 * 2),
+              ("viewportBoundsRange", ctypes.c_float * 2), ("viewportSubPixelBits", ctypes.c_uint32),
+              ("minMemoryMapAlignment", ctypes.c_size_t), ("minTexelBufferOffsetAlignment", ctypes.c_uint64),
+              ("minUniformBufferOffsetAlignment", ctypes.c_uint64), ("minStorageBufferOffsetAlignment", ctypes.c_uint64),
+              ("minTexelOffset", ctypes.c_int32), ("maxTexelOffset", ctypes.c_uint32), ("minTexelGatherOffset", ctypes.c_int32),
+              ("maxTexelGatherOffset", ctypes.c_uint32), ("minInterpolationOffset", ctypes.c_float),
+              ("maxInterpolationOffset", ctypes.c_float), ("subPixelInterpolationOffsetBits", ctypes.c_uint32),
+              ("maxFramebufferWidth", ctypes.c_uint32), ("maxFramebufferHeight", ctypes.c_uint32), ("maxFramebufferLayers", ctypes.c_uint32),
+              ("framebufferColorSampleCounts", ctypes.c_uint32), ("framebufferDepthSampleCounts", ctypes.c_uint32),
+              ("framebufferStencilSampleCounts", ctypes.c_uint32), ("framebufferNoAttachmentsSampleCounts", ctypes.c_uint32),
+              ("maxColorAttachments", ctypes.c_uint32), ("sampledImageColorSampleCounts", ctypes.c_uint32),
+              ("sampledImageIntegerSampleCounts", ctypes.c_uint32), ("sampledImageDepthSampleCounts", ctypes.c_uint32),
+              ("sampledImageStencilSampleCounts", ctypes.c_uint32), ("storageImageSampleCounts", ctypes.c_uint32),
+              ("maxSampleMaskWords", ctypes.c_uint32), ("timestampComputeAndGraphics", ctypes.c_uint32), ("timestampPeriod", ctypes.c_float),
+              ("maxClipDistances", ctypes.c_uint32), ("maxCullDistances", ctypes.c_uint32),
+              ("maxCombinedClipAndCullDistances", ctypes.c_uint32), ("discreteQueuePriorities", ctypes.c_uint32),
+              ("pointSizeRange", ctypes.c_float * 2), ("lineWidthRange", ctypes.c_float * 2), ("pointSizeGranularity", ctypes.c_float),
+              ("lineWidthGranularity", ctypes.c_float), ("strictLines", ctypes.c_uint32), ("standardSampleLocations", ctypes.c_uint32),
+              ("optimalBufferCopyOffsetAlignment", ctypes.c_uint64), ("optimalBufferCopyRowPitchAlignment", ctypes.c_uint64),
+              ("nonCoherentAtomSize", ctypes.c_uint64)]
+
+class VkPhysicalDeviceSparseProperties(ctypes.Structure):
+  _fields_ = [(n, ctypes.c_uint32) for n in ("residencyStandard2DBlockShape", "residencyStandard2DMultisampleBlockShape",
+              "residencyStandard3DBlockShape", "residencyAlignedMipSize", "residencyNonResidentStrict")]
+
+class VkPhysicalDeviceProperties(ctypes.Structure):
+  _fields_ = [("apiVersion", ctypes.c_uint32), ("driverVersion", ctypes.c_uint32), ("vendorID", ctypes.c_uint32), ("deviceID", ctypes.c_uint32),
+              ("deviceType", ctypes.c_uint32), ("deviceName", ctypes.c_char * 256), ("pipelineCacheUUID", ctypes.c_uint8 * 16),
+              ("limits", VkPhysicalDeviceLimits), ("sparseProperties", VkPhysicalDeviceSparseProperties)]
+assert ctypes.sizeof(VkPhysicalDeviceProperties) == 824 and VkPhysicalDeviceProperties.limits.offset + \
+  VkPhysicalDeviceLimits.timestampPeriod.offset == 720, "VkPhysicalDeviceProperties layout mismatch"
 
 class VkQueueFamilyProperties(ctypes.Structure):
   _fields_ = [("queueFlags", ctypes.c_uint32), ("queueCount", ctypes.c_uint32),
@@ -196,7 +260,7 @@ class _VK:
     self.vkDestroyInstance = fn('vkDestroyInstance', None, ctypes.c_void_p, ctypes.c_void_p)
     self.vkEnumeratePhysicalDevices = fn('vkEnumeratePhysicalDevices', ctypes.c_int, ctypes.c_void_p,
                                          ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_void_p))
-    self.vkGetPhysicalDeviceProperties = fn('vkGetPhysicalDeviceProperties', None, ctypes.c_void_p, ctypes.c_void_p)
+    self.vkGetPhysicalDeviceProperties = fn('vkGetPhysicalDeviceProperties', None, ctypes.c_void_p, ctypes.POINTER(VkPhysicalDeviceProperties))
     self.vkGetPhysicalDeviceMemoryProperties = fn('vkGetPhysicalDeviceMemoryProperties', None, ctypes.c_void_p,
                                                   ctypes.POINTER(VkPhysicalDeviceMemoryProperties))
     self.vkGetPhysicalDeviceQueueFamilyProperties = fn('vkGetPhysicalDeviceQueueFamilyProperties', None, ctypes.c_void_p,
@@ -274,8 +338,8 @@ class _VK:
 
 # launches recorded into one command buffer before it is submitted
 VK_MAX_BATCH = 64
-# storage buffers per kernel are capped by DEVICE_MAX_BUFS, leave headroom
-VK_MAX_BUFS_PER_LAUNCH = 16
+# storage buffers per kernel, the scheduler splits kernels with more
+VK_MAX_BUFS_PER_LAUNCH = DEVICE_MAX_BUFS["VK"]
 
 class _VKFrame:
   """One command buffer with its fence and descriptor pool. The device cycles through these so the CPU records while the GPU runs."""
@@ -299,6 +363,9 @@ class VKProgram(Program['VKDevice']):
 
     buf_count = sum(1 for _, a, _, _ in self.signature if a is not AddrSpace.ALU)
     self.alu_sig = [(i, dtype) for i, (_, a, dtype, _) in enumerate(self.signature) if a is AddrSpace.ALU]
+    if 4 * len(self.alu_sig) > dev.limits.maxPushConstantsSize:
+      raise RuntimeError(f"{self.name}: {len(self.alu_sig)} scalar args need {4*len(self.alu_sig)} bytes of push constants, "
+                         f"max {dev.limits.maxPushConstantsSize}")
 
     # Shader module
     code_buf = ctypes.create_string_buffer(obj.lib, len(obj.lib))
@@ -341,8 +408,11 @@ class VKProgram(Program['VKDevice']):
     vk, dev = self.dev.vk, self.dev
     # timed launches run alone so the timestamps only cover this kernel
     if wait: dev.synchronize()
+    st = time.perf_counter()
     frame = dev.recording_frame()
     bufs = [arg for (_, a, _, _), arg in zip(self.signature, args) if a is not AddrSpace.ALU]
+    if (big:=max((b[3] for b in bufs), default=0)) > dev.limits.maxStorageBufferRange:
+      raise RuntimeError(f"{self.name}: buffer of {big} bytes exceeds maxStorageBufferRange {dev.limits.maxStorageBufferRange}")
     if bufs:
       # each launch gets its own descriptor set: a set bound in a pending command buffer must not be updated
       desc_set = VkHandle()
@@ -364,11 +434,11 @@ class VKProgram(Program['VKDevice']):
                                     float(args[i]) if dt in dtypes.floats else int(args[i])) for i, dt in self.alu_sig)
       pc_buf = ctypes.create_string_buffer(packed, len(packed))
       vk.vkCmdPushConstants(cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, len(packed), pc_buf)
-    if wait:
+    if wait and dev.timestamp_bits:
       vk.vkCmdResetQueryPool(cmd, dev.query_pool, 0, 2)
       vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, dev.query_pool, 0)
     vk.vkCmdDispatch(cmd, *global_size)
-    if wait:
+    if wait and dev.timestamp_bits:
       vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dev.query_pool, 1)
     # the next kernel in the batch may read what this one wrote
     vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
@@ -377,10 +447,12 @@ class VKProgram(Program['VKDevice']):
 
     if wait:
       dev.synchronize()
+      if not dev.timestamp_bits: return time.perf_counter() - st
       ts = (ctypes.c_uint64 * 2)()
       _vk_check(vk.vkGetQueryPoolResults(dev.vk_dev, dev.query_pool, 0, 2, ctypes.sizeof(ts), ts, 8,
                                          VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults")
-      return ((ts[1] - ts[0]) * dev.timestamp_period) / 1e9
+      # only the low timestampValidBits count, the difference wraps with them
+      return (((ts[1] - ts[0]) & ((1 << dev.timestamp_bits) - 1)) * dev.timestamp_period) / 1e9
     if frame.launches >= VK_MAX_BATCH: dev.submit()
     return None
 
@@ -514,16 +586,19 @@ class VKDevice(Compiled):
 
     # Prefer discrete/integrated GPUs over CPU (Lavapipe)
     def dev_prio(pd):
-      props = (ctypes.c_uint32 * 256)()
-      vk.vkGetPhysicalDeviceProperties(pd, props)
-      return {2: 0, 1: 1, 3: 2, 4: 3, 0: 4}.get(props[4], 5)
+      vk.vkGetPhysicalDeviceProperties(pd, ctypes.byref(props:=VkPhysicalDeviceProperties()))
+      return {2: 0, 1: 1, 3: 2, 4: 3, 0: 4}.get(props.deviceType, 5)
     sorted_pdevs = sorted(list(pdevs), key=dev_prio)
     self.device_id = int(idx) if ":" in device and (idx := device.split(":")[1]).isdigit() else 0
     self.phys_dev = ctypes.c_void_p(sorted_pdevs[self.device_id % len(sorted_pdevs)])
 
-    props_buf = (ctypes.c_uint32 * 256)()
-    vk.vkGetPhysicalDeviceProperties(self.phys_dev, props_buf)
-    self.timestamp_period = struct.unpack("<f", bytes(props_buf)[720:724])[0] or 1.0
+    vk.vkGetPhysicalDeviceProperties(self.phys_dev, ctypes.byref(props:=VkPhysicalDeviceProperties()))
+    self.device_name, self.limits = props.deviceName.decode(), props.limits
+    lim = self.limits
+    self.timestamp_period = lim.timestampPeriod or 1.0
+    if lim.maxPerStageDescriptorStorageBuffers < VK_MAX_BUFS_PER_LAUNCH:
+      raise RuntimeError(f"{self.device_name}: {lim.maxPerStageDescriptorStorageBuffers} storage buffers per stage, "
+                         f"VK needs {VK_MAX_BUFS_PER_LAUNCH}")
 
     self.mem_props = VkPhysicalDeviceMemoryProperties()
     vk.vkGetPhysicalDeviceMemoryProperties(self.phys_dev, ctypes.byref(self.mem_props))
@@ -533,6 +608,8 @@ class VKDevice(Compiled):
     q_props = (VkQueueFamilyProperties * q_cnt.value)()
     vk.vkGetPhysicalDeviceQueueFamilyProperties(self.phys_dev, ctypes.byref(q_cnt), q_props)
     self.q_family = next(i for i, q in enumerate(q_props) if q.queueFlags & VK_QUEUE_COMPUTE_BIT)
+    # 0 means the queue has no timestamps
+    self.timestamp_bits = q_props[self.q_family].timestampValidBits
 
     prio = ctypes.c_float(1.0)
     q_info = VkDeviceQueueCreateInfo(2, None, 0, self.q_family, 1, ctypes.pointer(prio))
@@ -568,7 +645,12 @@ class VKDevice(Compiled):
     _vk_check(vk.vkCreateQueryPool(self.vk_dev, ctypes.byref(qp_info), None, ctypes.byref(self.query_pool)), "vkCreateQueryPool")
 
     self.vk_allocator = VKAllocator(self)
-    super().__init__(device, self.vk_allocator, VKProgram)
+    # the renderer is built from the target alone, so device limits travel in the arch string
+    arch = ",".join(f"{k}={v}" for k, v in {"LOCAL_MAX": "x".join(map(str, lim.maxComputeWorkGroupSize)),
+                                           "LOCAL_INVOCATIONS": lim.maxComputeWorkGroupInvocations,
+                                           "GLOBAL_MAX": "x".join(map(str, lim.maxComputeWorkGroupCount)),
+                                           "SHARED_MAX": lim.maxComputeSharedMemorySize}.items())
+    super().__init__(device, self.vk_allocator, VKProgram, arch=arch)
 
   def _type_ok(self, i:int, flags:int) -> bool:
     return (f:=self.mem_props.memoryTypes[i].propertyFlags) & flags == flags and not f & VK_MEMORY_PROPERTY_AMD_MASK

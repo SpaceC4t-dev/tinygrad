@@ -4,7 +4,7 @@ from tinygrad.uop.ops import UOp, Ops, PatternMatcher, UPat
 from tinygrad.renderer import Compiler, CompileError
 from tinygrad.renderer.cstyle import CStyleLanguage, base_rewrite, pm_narrow_uint
 from tinygrad.renderer.wgsl import packed_load, packed_store, is_packed, _packed_size, is_nan, packed_rmw
-from tinygrad.helpers import Target, suppress_finalizing
+from tinygrad.helpers import Target, suppress_finalizing, prod
 from tinygrad.runtime.support import c
 
 glsl_matcher = PatternMatcher([
@@ -157,3 +157,16 @@ class VKRenderer(GLSLRenderer):
   def __init__(self, target:Target):
     super().__init__(target)
     self.compiler = VKCompiler()
+    # VKDevice puts its limits in the arch, the defaults are the minimums the Vulkan spec guarantees
+    opts = dict(x.split("=", 1) for x in target.arch.split(",") if "=" in x)
+    self.local_invocations = int(opts.get("LOCAL_INVOCATIONS", 128))
+    lx, ly, lz = (min(int(x), self.local_invocations) for x in opts.get("LOCAL_MAX", "128x128x64").split("x"))
+    gx, gy, gz = (min(int(x), 0x7FFFFFFF) for x in opts.get("GLOBAL_MAX", "65535x65535x65535").split("x"))
+    self.local_max, self.global_max = (lx, ly, lz), (gx, gy, gz)
+    self.shared_max = int(opts.get("SHARED_MAX", 16384))
+
+  def render(self, uops:list[UOp]) -> str:
+    local_size = prod(u.src[0].vmax for u in uops if u.op is Ops.SPECIAL and u.arg[0] == 'l')
+    if local_size > self.local_invocations:
+      raise CompileError(f"local size {local_size} exceeds maxComputeWorkGroupInvocations {self.local_invocations}")
+    return super().render(uops)

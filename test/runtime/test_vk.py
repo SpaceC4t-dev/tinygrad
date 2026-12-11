@@ -51,6 +51,32 @@ class TestVK(GLSLBackendTests, unittest.TestCase):
     np.testing.assert_equal(t.numpy(), a)
     np.testing.assert_equal((t * 2).numpy(), a * 2)
 
+  def test_device_limits(self):
+    dev = Device[Device.DEFAULT]
+    lim, ren = dev.limits, dev.renderer
+    # spec minimums, a misread struct gives garbage here
+    self.assertGreaterEqual(lim.maxComputeWorkGroupInvocations, 128)
+    self.assertGreaterEqual(lim.maxComputeSharedMemorySize, 16384)
+    self.assertGreaterEqual(lim.maxPushConstantsSize, 128)
+    self.assertGreater(dev.timestamp_period, 0)
+    self.assertEqual(ren.local_invocations, lim.maxComputeWorkGroupInvocations)
+    self.assertEqual(ren.shared_max, lim.maxComputeSharedMemorySize)
+    for i in range(3): self.assertLessEqual(ren.local_max[i], min(lim.maxComputeWorkGroupSize[i], lim.maxComputeWorkGroupInvocations))
+
+  def test_renderer_limits_from_arch(self):
+    from tinygrad.helpers import Target
+    from tinygrad.renderer import CompileError
+    from tinygrad.renderer.glsl import VKRenderer
+    from tinygrad.uop.ops import UOp
+    # no limits in the arch: Vulkan spec minimums
+    ren = VKRenderer(Target(device="VK"))
+    self.assertEqual((ren.local_max, ren.local_invocations, ren.shared_max), ((128, 128, 64), 128, 16384))
+    ren = VKRenderer(Target(device="VK", arch="LOCAL_MAX=256x256x64,LOCAL_INVOCATIONS=256,GLOBAL_MAX=65535x65535x65535,SHARED_MAX=32768"))
+    self.assertEqual((ren.local_max, ren.local_invocations, ren.shared_max), ((256, 256, 64), 256, 32768))
+    # the total work group size is checked at render, BEAM skips candidates that raise
+    lidx = [UOp.special(n, f"lidx{i}") for i, n in enumerate((32, 16))]
+    with self.assertRaises(CompileError): ren.render(lidx)
+
   def test_timestamp(self):
     GlobalCounters.reset()
     with Context(DEBUG=2):
