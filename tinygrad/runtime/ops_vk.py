@@ -1,20 +1,26 @@
-import ctypes, struct
+import ctypes, struct, collections
 from tinygrad.device import BufferStorage, Compiled, Allocator, BufferSpec, Program
 from tinygrad.renderer import TinyELF
 from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.renderer.glsl import VKRenderer
-from tinygrad.helpers import round_up, suppress_finalizing, from_mv
+from tinygrad.helpers import round_up, suppress_finalizing, from_mv, getenv, unwrap
 from tinygrad.runtime.support import c
+from tinygrad.runtime.support.memory import TLSFAllocator
 
 VkHandle = ctypes.c_uint64
 
 # Vulkan constants
 VK_API_VERSION_1_2 = (1 << 22) | (2 << 12)
 VK_QUEUE_COMPUTE_BIT = 0x2
+VK_BUFFER_USAGE_TRANSFER_SRC_BIT = 0x1
+VK_BUFFER_USAGE_TRANSFER_DST_BIT = 0x2
 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT = 0x80
 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT = 0x1
 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT = 0x2
 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT = 0x4
+VK_MEMORY_PROPERTY_HOST_CACHED_BIT = 0x8
+# AMD device coherent/uncached types, slow for normal use
+VK_MEMORY_PROPERTY_AMD_MASK = 0xC0
 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER = 7
 VK_SHADER_STAGE_COMPUTE_BIT = 0x20
 VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x2
@@ -26,10 +32,19 @@ VK_QUERY_TYPE_TIMESTAMP = 2
 VK_QUERY_RESULT_64_BIT = 0x1
 VK_QUERY_RESULT_WAIT_BIT = 0x2
 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x800
+VK_PIPELINE_STAGE_TRANSFER_BIT = 0x1000
 VK_PIPELINE_STAGE_HOST_BIT = 0x4000
 VK_ACCESS_SHADER_READ_BIT = 0x20
 VK_ACCESS_SHADER_WRITE_BIT = 0x40
+VK_ACCESS_TRANSFER_READ_BIT = 0x800
+VK_ACCESS_TRANSFER_WRITE_BIT = 0x1000
 VK_ACCESS_HOST_READ_BIT = 0x2000
+
+# buffers are sub-allocated from chunks of device memory, drivers cap the number of vkAllocateMemory calls (maxMemoryAllocationCount)
+VK_CHUNK_SIZE = 256 << 20
+# buffers this large get their own allocation
+VK_DEDICATED_MIN = VK_CHUNK_SIZE // 4
+VK_STAGING_SIZE = 64 << 20
 
 # Vulkan structures
 class VkApplicationInfo(ctypes.Structure):
@@ -159,6 +174,9 @@ class VkQueryPoolCreateInfo(ctypes.Structure):
   _fields_ = [("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p), ("flags", ctypes.c_uint32),
               ("queryType", ctypes.c_uint32), ("queryCount", ctypes.c_uint32), ("pipelineStatistics", ctypes.c_uint32)]
 
+class VkBufferCopy(ctypes.Structure):
+  _fields_ = [("srcOffset", ctypes.c_uint64), ("dstOffset", ctypes.c_uint64), ("size", ctypes.c_uint64)]
+
 class VkMemoryBarrier(ctypes.Structure):
   _fields_ = [("sType", ctypes.c_uint32), ("pNext", ctypes.c_void_p), ("srcAccessMask", ctypes.c_uint32), ("dstAccessMask", ctypes.c_uint32)]
 
@@ -236,6 +254,7 @@ class _VK:
     self.vkCmdPipelineBarrier = fn('vkCmdPipelineBarrier', None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
                                    ctypes.c_uint32, ctypes.POINTER(VkMemoryBarrier), ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
                                    ctypes.c_void_p)
+    self.vkCmdCopyBuffer = fn('vkCmdCopyBuffer', None, ctypes.c_void_p, VkHandle, VkHandle, ctypes.c_uint32, ctypes.POINTER(VkBufferCopy))
     self.vkCmdDispatch = fn('vkCmdDispatch', None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
     self.vkQueueSubmit = fn('vkQueueSubmit', ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
                             ctypes.POINTER(VkSubmitInfo), VkHandle)
@@ -352,7 +371,7 @@ class VKProgram(Program['VKDevice']):
     if wait:
       vk.vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, dev.query_pool, 1)
     # the next kernel in the batch may read what this one wrote
-    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+    vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1,
                             ctypes.byref(dev.compute_barrier), 0, None, 0, None)
     frame.launches += 1
 
@@ -365,44 +384,118 @@ class VKProgram(Program['VKDevice']):
     if frame.launches >= VK_MAX_BATCH: dev.submit()
     return None
 
+class _VKChunk:
+  """A vkAllocateMemory allocation. Shared chunks hand out ranges with a TLSF allocator, dedicated ones hold one buffer."""
+  def __init__(self, dev:'VKDevice', size:int, mem_type:int, shared:bool):
+    self.size, self.mem_type = size, mem_type
+    self.mem = VkHandle()
+    _vk_check(dev.vk.vkAllocateMemory(dev.vk_dev, ctypes.byref(VkMemoryAllocateInfo(5, None, size, mem_type)), None, ctypes.byref(self.mem)),
+              "vkAllocateMemory")
+    self.ptr = 0
+    if dev.mem_props.memoryTypes[mem_type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT:
+      mapped = ctypes.c_void_p()
+      _vk_check(dev.vk.vkMapMemory(dev.vk_dev, self.mem, 0, size, 0, ctypes.byref(mapped)), "vkMapMemory")
+      self.ptr = mapped.value or 0
+    self.tlsf = TLSFAllocator(size) if shared else None
+
+  def free(self, dev:'VKDevice'): dev.vk.vkFreeMemory(dev.vk_dev, self.mem, None)  # implicitly unmaps
+
+# storage: (vkbuffer, chunk, host pointer or 0, size, offset in chunk)
+VKBuf = tuple[int, _VKChunk, int, int, int]
+
 class VKAllocator(Allocator['VKDevice']):
-  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+  def __init__(self, dev:'VKDevice'):
+    super().__init__(dev)
+    self.chunks:dict[int, list[_VKChunk]] = collections.defaultdict(list)
+    self.staging:VKBuf|None = None
+
+  def _create(self, size:int, flags:tuple[int, ...], shared:bool) -> VKBuf:
     vk, dev = self.dev.vk, self.dev
-    sz = max(round_up(size, 4), 4)
     buf = VkHandle()
-    b_info = VkBufferCreateInfo(12, None, 0, sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0, 0, None)
-    _vk_check(vk.vkCreateBuffer(dev.vk_dev, ctypes.byref(b_info), None, ctypes.byref(buf)), "vkCreateBuffer")
-    reqs = VkMemoryRequirements()
-    vk.vkGetBufferMemoryRequirements(dev.vk_dev, buf, ctypes.byref(reqs))
-    mem_idx = dev.find_memory_type(reqs.memoryTypeBits)
-    mem = VkHandle()
-    m_info = VkMemoryAllocateInfo(5, None, reqs.size, mem_idx)
-    _vk_check(vk.vkAllocateMemory(dev.vk_dev, ctypes.byref(m_info), None, ctypes.byref(mem)), "vkAllocateMemory")
-    _vk_check(vk.vkBindBufferMemory(dev.vk_dev, buf, mem, 0), "vkBindBufferMemory")
-    mapped = ctypes.c_void_p()
-    _vk_check(vk.vkMapMemory(dev.vk_dev, mem, 0, sz, 0, ctypes.byref(mapped)), "vkMapMemory")
-    return BufferStorage((buf.value, mem.value, mapped.value, sz))
+    usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
+    _vk_check(vk.vkCreateBuffer(dev.vk_dev, ctypes.byref(VkBufferCreateInfo(12, None, 0, size, usage, 0, 0, None)), None, ctypes.byref(buf)),
+              "vkCreateBuffer")
+    try:
+      reqs = VkMemoryRequirements()
+      vk.vkGetBufferMemoryRequirements(dev.vk_dev, buf, ctypes.byref(reqs))
+      mem_type = dev.find_memory_type(reqs.memoryTypeBits, *flags)
+      if not shared or reqs.size >= VK_DEDICATED_MIN: chunk, off = _VKChunk(dev, reqs.size, mem_type, shared=False), 0
+      else:
+        for chunk in self.chunks[mem_type]:
+          try:
+            off = unwrap(chunk.tlsf).alloc(reqs.size, reqs.alignment)
+            break
+          except MemoryError: pass
+        else:
+          self.chunks[mem_type].append(chunk:=_VKChunk(dev, VK_CHUNK_SIZE, mem_type, shared=True))
+          off = unwrap(chunk.tlsf).alloc(reqs.size, reqs.alignment)
+      _vk_check(vk.vkBindBufferMemory(dev.vk_dev, buf, chunk.mem, off), "vkBindBufferMemory")
+    except BaseException:
+      vk.vkDestroyBuffer(dev.vk_dev, buf, None)
+      raise
+    return (buf.value, chunk, chunk.ptr + off if chunk.ptr else 0, size, off)
 
-  def _copyin(self, dest:tuple[int, int, int, int], src:memoryview):
-    if src.nbytes:
-      # the mapped memory may still be read by an in-flight kernel
-      self.dev.synchronize()
-      buf = (ctypes.c_char * src.nbytes).from_buffer_copy(src) if src.readonly else from_mv(src)
-      ctypes.memmove(dest[2], buf, src.nbytes)
+  def _release(self, b:VKBuf):
+    buf, chunk, _, _, off = b
+    self.dev.vk.vkDestroyBuffer(self.dev.vk_dev, buf, None)
+    if chunk.tlsf is not None: chunk.tlsf.free(off)
+    else: chunk.free(self.dev)
 
-  def _copyout(self, dest:memoryview, src:tuple[int, int, int, int]):
-    if dest.nbytes:
-      self.dev.synchronize()
-      ctypes.memmove(from_mv(dest), src[2], dest.nbytes)
+  def _alloc(self, size:int, options:BufferSpec) -> BufferStorage:
+    return BufferStorage(self._create(max(round_up(size, 4), 4), (self.dev.buffer_flags,), shared=True))
 
   def _free(self, storage:BufferStorage, options:BufferSpec):
-    vk, dev = self.dev.vk, self.dev
     # the buffer may be referenced by recorded or in-flight command buffers
+    self.dev.synchronize()
+    self._release(storage.buf)
+
+  def free_memory(self):
+    if self.staging is not None: self._release(self.staging)
+    for chunks in self.chunks.values():
+      for chunk in chunks: chunk.free(self.dev)
+    self.chunks.clear()
+
+  def _copy(self, src:int, dst:int, src_off:int, dst_off:int, size:int):
+    dev = self.dev
+    frame = dev.recording_frame()
+    dev.vk.vkCmdCopyBuffer(frame.cmd_buf, src, dst, 1, ctypes.byref(VkBufferCopy(src_off, dst_off, size)))
+    dev.vk.vkCmdPipelineBarrier(frame.cmd_buf, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0, 1, ctypes.byref(dev.transfer_barrier), 0, None, 0, None)
+    frame.launches += 1
     dev.synchronize()
-    buf, mem, _, _ = storage.buf
-    vk.vkUnmapMemory(dev.vk_dev, mem)
-    vk.vkDestroyBuffer(dev.vk_dev, buf, None)
-    vk.vkFreeMemory(dev.vk_dev, mem, None)
+
+  def _staging(self) -> VKBuf:
+    if self.staging is None:
+      host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+      self.staging = self._create(VK_STAGING_SIZE, (host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, host), shared=False)
+    return self.staging
+
+  def _copyin(self, dest:VKBuf, src:memoryview):
+    if not src.nbytes: return
+    host = (ctypes.c_char * src.nbytes).from_buffer_copy(src) if src.readonly else from_mv(src)
+    if dest[2]:
+      # the mapped memory may still be read by an in-flight kernel
+      self.dev.synchronize()
+      ctypes.memmove(dest[2], host, src.nbytes)
+      return
+    staging = self._staging()
+    for off in range(0, src.nbytes, VK_STAGING_SIZE):
+      n = min(VK_STAGING_SIZE, src.nbytes - off)
+      ctypes.memmove(staging[2], ctypes.addressof(host) + off, n)
+      self._copy(staging[0], dest[0], 0, off, n)
+
+  def _copyout(self, dest:memoryview, src:VKBuf):
+    if not dest.nbytes: return
+    host = from_mv(dest)
+    if src[2]:
+      self.dev.synchronize()
+      ctypes.memmove(host, src[2], dest.nbytes)
+      return
+    staging = self._staging()
+    for off in range(0, dest.nbytes, VK_STAGING_SIZE):
+      n = min(VK_STAGING_SIZE, dest.nbytes - off)
+      self._copy(src[0], staging[0], off, 0, n)
+      ctypes.memmove(ctypes.addressof(host) + off, staging[2], n)
 
 class VKDevice(Compiled):
   renderers = [VKRenderer]
@@ -455,23 +548,36 @@ class VKDevice(Compiled):
 
     self.frames = [_VKFrame(self) for _ in range(2)]
     self.frame_idx = 0
-    self.compute_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
-    # makes kernel writes visible to the host before the fence signals
-    self.host_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT)
+    gpu_access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT
+    self.compute_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT, gpu_access)
+    self.transfer_barrier = VkMemoryBarrier(46, None, VK_ACCESS_TRANSFER_WRITE_BIT, gpu_access)
+    # makes kernel and copy writes visible to the host before the fence signals
+    self.host_barrier = VkMemoryBarrier(46, None, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT)
+
+    # map buffers directly when the main device-local heap is host visible (APUs, resizable BAR, lavapipe), else copy through staging
+    mp = self.mem_props
+    local_heaps = [i for i in range(mp.memoryHeapCount) if mp.memoryHeaps[i].flags & 1] or list(range(mp.memoryHeapCount))
+    main_heap = max(local_heaps, key=lambda i: mp.memoryHeaps[i].size)
+    mapped_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+    self.mapped = not getenv("VK_STAGING") and any(mp.memoryTypes[i].heapIndex == main_heap and self._type_ok(i, mapped_flags)
+                                                    for i in range(mp.memoryTypeCount))
+    self.buffer_flags = mapped_flags if self.mapped else VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
 
     qp_info = VkQueryPoolCreateInfo(11, None, 0, VK_QUERY_TYPE_TIMESTAMP, 2, 0)
     self.query_pool = VkHandle()
     _vk_check(vk.vkCreateQueryPool(self.vk_dev, ctypes.byref(qp_info), None, ctypes.byref(self.query_pool)), "vkCreateQueryPool")
 
-    super().__init__(device, VKAllocator(self), VKProgram)
+    self.vk_allocator = VKAllocator(self)
+    super().__init__(device, self.vk_allocator, VKProgram)
 
-  def find_memory_type(self, type_bits:int) -> int:
-    for req in (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT):
+  def _type_ok(self, i:int, flags:int) -> bool:
+    return (f:=self.mem_props.memoryTypes[i].propertyFlags) & flags == flags and not f & VK_MEMORY_PROPERTY_AMD_MASK
+
+  def find_memory_type(self, type_bits:int, *flag_options:int) -> int:
+    for flags in flag_options:
       for i in range(self.mem_props.memoryTypeCount):
-        if (type_bits & (1 << i)) and (self.mem_props.memoryTypes[i].propertyFlags & req) == req:
-          return i
-    raise RuntimeError("No suitable host-visible Vulkan memory type found")
+        if (type_bits & (1 << i)) and self._type_ok(i, flags): return i
+    raise RuntimeError(f"No Vulkan memory type with flags {[hex(f) for f in flag_options]} in {type_bits:#x}")
 
   def _wait(self, frame:_VKFrame):
     if frame.submitted:
@@ -495,7 +601,7 @@ class VKDevice(Compiled):
     frame = self.frames[self.frame_idx]
     if not frame.recording or frame.launches == 0: return
     vk = self.vk
-    vk.vkCmdPipelineBarrier(frame.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+    vk.vkCmdPipelineBarrier(frame.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
                             ctypes.byref(self.host_barrier), 0, None, 0, None)
     _vk_check(vk.vkEndCommandBuffer(frame.cmd_buf), "vkEndCommandBuffer")
     submit = VkSubmitInfo(4, None, 0, None, None, 1, ctypes.pointer(frame.cmd_buf), 0, None)
@@ -510,6 +616,7 @@ class VKDevice(Compiled):
   def finalize(self):
     self.synchronize()
     super().finalize()
+    self.vk_allocator.free_memory()
     vk = self.vk
     vk.vkDestroyQueryPool(self.vk_dev, self.query_pool, None)
     for frame in self.frames:
