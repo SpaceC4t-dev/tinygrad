@@ -98,7 +98,6 @@ class _GL:
                                      ctypes.POINTER(ctypes.c_int), ctypes.c_char_p)
     self.glUseProgram = gl_fn('glUseProgram', None, ctypes.c_uint)
     self.glDeleteProgram = gl_fn('glDeleteProgram', None, ctypes.c_uint)
-    self.glGetUniformLocation = gl_fn('glGetUniformLocation', ctypes.c_int, ctypes.c_uint, ctypes.c_char_p)
     self.glUniform1i = gl_fn('glUniform1i', None, ctypes.c_int, ctypes.c_int)
     self.glUniform1ui = gl_fn('glUniform1ui', None, ctypes.c_int, ctypes.c_uint)
     self.glUniform1f = gl_fn('glUniform1f', None, ctypes.c_int, ctypes.c_float)
@@ -152,11 +151,8 @@ class GLProgram(Program['GLDevice']):
       gl.glDeleteProgram(self.prg)
       raise RuntimeError(f"GLSL link failed: {log.value.decode()}")
 
-    self.uniforms: dict[int, int] = {}
-    for i, (name, addrspace, _, shape) in enumerate(self.signature):
-      if addrspace is AddrSpace.ALU:
-        u_name = (name.replace(":", "_") if name is not None else f"data{i}") + "_" + "_".join(str(x) for x in shape)
-        self.uniforms[i] = gl.glGetUniformLocation(self.prg, u_name.encode())
+    # GLSLRenderer gives the scalar args layout(location=N) in argument order
+    self.uniforms = {i: loc for loc, i in enumerate(i for i, (_, addrspace, _, _) in enumerate(self.signature) if addrspace is AddrSpace.ALU)}
 
   @suppress_finalizing
   def __del__(self):
@@ -168,10 +164,10 @@ class GLProgram(Program['GLDevice']):
     binding = 0
     for i, ((_, addrspace, dtype, _), arg) in enumerate(zip(self.signature, args)):
       if addrspace is AddrSpace.ALU:
-        if (loc := self.uniforms[i]) >= 0:
-          if dtype in dtypes.floats: gl.glUniform1f(loc, float(arg))
-          elif dtype in dtypes.uints: gl.glUniform1ui(loc, int(arg))
-          else: gl.glUniform1i(loc, int(arg))
+        loc = self.uniforms[i]
+        if dtype in dtypes.floats: gl.glUniform1f(loc, float(arg))
+        elif dtype in dtypes.uints: gl.glUniform1ui(loc, int(arg))
+        else: gl.glUniform1i(loc, int(arg))
       else:
         gl.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, arg)
         binding += 1

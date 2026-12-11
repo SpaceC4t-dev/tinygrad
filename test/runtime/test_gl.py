@@ -44,10 +44,20 @@ class GLSLBackendTests:
 
   def test_symbolic_var_uniform(self):
     v = UOp.variable("v", 1, 10)
-    a = Tensor.arange(10, dtype=dtypes.float32).realize()
+    # numpy data, an arange sum folds into a formula of v and runs on CPU
+    a_np = np.random.default_rng(1).integers(0, 100, 10).astype(np.float32)
+    a = Tensor(a_np).realize()
     for val in (1, 4, 7):
       b = a[:v.bind(val)].sum().numpy()
-      self.assertAlmostEqual(float(b), float(sum(range(val))), places=5)
+      self.assertAlmostEqual(float(b), float(a_np[:val].sum()), places=5)
+
+  def test_two_symbolic_vars(self):
+    # two scalar args in one kernel: swapping them changes the result, so a mixed up binding shows
+    a_np = np.random.default_rng(0).integers(0, 100, (10, 10)).astype(np.float32)
+    a = Tensor(a_np).realize()
+    vi, vj = UOp.variable("vi", 1, 10), UOp.variable("vj", 1, 10)
+    for i, j in ((2, 7), (7, 2), (3, 3)):
+      self.assertEqual(a[:vi.bind(i), :vj.bind(j)].sum().item(), float(a_np[:i, :j].sum()))
 
   def test_zero_size_and_timing(self):
     empty = Tensor.empty(0, dtype=dtypes.float32).realize()

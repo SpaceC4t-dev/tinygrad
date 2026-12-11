@@ -90,7 +90,8 @@ class GLSLRenderer(CStyleLanguage):
     prg += f"layout(local_size_x={local_size[0]}, local_size_y={local_size[1]}, local_size_z={local_size[2]}) in;\n"
     prg += "const float INFINITY = uintBitsToFloat(0x7f800000u);\n"
     prg += "const float NAN = uintBitsToFloat(0x7fc00000u);\n"
-    binding = 0
+    # scalar args get explicit uniform locations in argument order, so the runtime binds them by position, not by name
+    binding, location = 0, 0
     decls, push_consts = [], []
     for name, (u, _) in bufs:
       if u.addrspace == AddrSpace.GLOBAL:
@@ -99,7 +100,8 @@ class GLSLRenderer(CStyleLanguage):
       elif self.use_push_constants:
         push_consts.append(f"  {self.buf_map(u)} {name};")
       else:
-        decls.append(f"uniform {self.buf_map(u)} {name};")
+        decls.append(f"layout(location={location}) uniform {self.buf_map(u)} {name};")
+        location += 1
     if push_consts:
       decls.append("layout(push_constant) uniform PushConstants {\n" + "\n".join(push_consts) + "\n};")
     prg += "\n".join(external_local_bufs + decls)
