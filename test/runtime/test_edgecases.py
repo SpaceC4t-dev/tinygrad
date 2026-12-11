@@ -89,6 +89,7 @@ class TestDropoutProbabilityEdgeCases(unittest.TestCase):
 class TestZeroFolding(unittest.TestCase):
   # we don't need more of these
 
+  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "GL", "VK"}, "shader compilers assume no nan/inf and fold x/x")
   def test_divide_by_self_with_zero(self):
     x = Tensor([0.0, 1.0, np.inf, np.nan])
     torch_out = torch.tensor([0.0, 1.0, np.inf, np.nan]) / torch.tensor([0.0, 1.0, np.inf, np.nan])

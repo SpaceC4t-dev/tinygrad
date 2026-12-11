@@ -4,8 +4,8 @@ from tinygrad import Tensor, Device, dtypes
 from tinygrad.helpers import Context
 from tinygrad.uop.ops import UOp
 
-@unittest.skipUnless(Device.DEFAULT == "GL", "testing GL backend")
-class TestGL(unittest.TestCase):
+# shared by the GLSL based backends, see test_vk.py
+class GLSLBackendTests:
   def test_basic_ops(self):
     a = Tensor([1.0, 2.0, -3.5, 4.25])
     b = Tensor([0.5, -1.0, 2.0, 8.0])
@@ -55,6 +55,9 @@ class TestGL(unittest.TestCase):
     with Context(DEBUG=0):
       a = Tensor.ones(16).contiguous().realize()
       self.assertEqual(a.numpy().sum(), 16.0)
+
+@unittest.skipUnless(Device.DEFAULT == "GL", "testing GL backend")
+class TestGL(GLSLBackendTests, unittest.TestCase): pass
 
 if __name__ == "__main__":
   unittest.main()

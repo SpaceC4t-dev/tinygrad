@@ -33,7 +33,7 @@ unary_operations = [(Tensor.exp, np.exp), (Tensor.log, np.log), (Tensor.sin, np.
 
 # TODO: CI CUDA segfaults on sin, WEBGPU and NIR sines are not precise enough for large numbers
 if ((DEV.interface.startswith("MOCK") and Device.DEFAULT in {"NV", "CUDA"})
-    or Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer)):
+    or Device.DEFAULT in {"WEBGPU", "GL", "VK"} or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer)):
   unary_operations.remove((Tensor.sin, np.sin))
   unary_operations.remove((Tensor.cos, np.cos))
 
@@ -110,7 +110,7 @@ def universal_test_cast(a, in_dtype, dtype):
   numpy_value = np.array([a], dtype=_to_np_dtype(in_dtype)).astype(_to_np_dtype(dtype))
   np.testing.assert_equal(tensor_value.numpy(), numpy_value)
 
-@unittest.skipIf(Device.DEFAULT == "WEBGPU", "Inf and nan cases are wrong on WebGPU")
+@unittest.skipIf(Device.DEFAULT in {"WEBGPU", "GL", "VK"}, "Inf and nan cases are wrong on WebGPU and GLSL")
 def universal_test_midcast(a, b, c, op1, op2, d1:DType, d2:DType):
   if not isinstance(op1, tuple): op1 = (op1, op1)
   if not isinstance(op2, tuple): op2 = (op2, op2)
@@ -295,6 +295,7 @@ class TestDTypeALU(unittest.TestCase):
     self.assertEqual((((x*-1)*y) < -1).tolist(), [True, False])
     self.assertEqual((((c.where(0, b*2**30)-2**30)+c.where(0, b*2**30)) < 2**29).tolist(), [False, True])
 
+  @unittest.skipIf(Device.DEFAULT in {"GL", "VK"}, "GLSL compilers reassociate float adds")
   def test_float_reassociate(self):
     x, y, c = Tensor([1e8]), Tensor([3.]), Tensor([True])
     self.assertEqual(((x-1e8)+Tensor([1.])).tolist(), [1.])
@@ -304,7 +305,8 @@ class TestDTypeALU(unittest.TestCase):
     self.assertEqual(((Tensor([1.])+z*-3.5)+z).tolist(), [-math.inf])
     self.assertEqual(((Tensor([1.])+c.where(1e8, x))+c.where(-1e8, x)).tolist(), [0.])
 
-  @unittest.skipIf(Device.DEFAULT == "WEBGPU" or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer), "backend compiler reassociates floats")
+  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "GL", "VK"} or isinstance(Device[Device.DEFAULT].renderer, NIRRenderer),
+                   "backend compiler reassociates floats")
   def test_float_reassociate_consts(self): self.assertEqual(((Tensor([1.])+1e8)-1e8).tolist(), [0.])
 
   def test_fused_div_matches_unfused(self):
@@ -312,7 +314,7 @@ class TestDTypeALU(unittest.TestCase):
     for f, g in ((lambda: x*y, lambda p: p/y), (lambda: x/y, lambda p: p/z), (lambda: z*z, lambda p: 1/p), (lambda: z*z*z, lambda p: 1/p)):
       np.testing.assert_equal(g(f()).numpy(), g(f().realize()).numpy())
 
-  @unittest.skipIf(Device.DEFAULT == "CL", "rusticl fdiv scaling reassociates (x*c)*0.25 past inf")
+  @unittest.skipIf(Device.DEFAULT in {"CL", "VK"}, "fdiv scaling reassociates (x*c)*0.25 past inf")
   def test_fused_recip_const_matches_unfused(self):
     x = Tensor([3e38, 1e30, 1.7])
     np.testing.assert_equal((1/(x*3)).numpy(), (1/(x*3).realize()).numpy())

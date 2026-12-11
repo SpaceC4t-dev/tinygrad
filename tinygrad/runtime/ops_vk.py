@@ -358,6 +358,8 @@ class VKAllocator(Allocator['VKDevice']):
 
   def _copyin(self, dest:tuple[int, int, int, int], src:memoryview):
     if src.nbytes:
+      # the mapped memory may still be read by an in-flight kernel
+      self.dev.synchronize()
       buf = (ctypes.c_char * src.nbytes).from_buffer_copy(src) if src.readonly else from_mv(src)
       ctypes.memmove(dest[2], buf, src.nbytes)
 
