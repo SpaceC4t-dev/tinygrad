@@ -22,6 +22,7 @@ GL_LINK_STATUS = 0x8B82
 GL_INFO_LOG_LENGTH = 0x8B84
 GL_SHADER_STORAGE_BUFFER = 0x90D2
 GL_DYNAMIC_DRAW = 0x88E8
+GL_BUFFER_UPDATE_BARRIER_BIT = 0x00000200
 GL_SHADER_STORAGE_BARRIER_BIT = 0x00002000
 GL_TIME_ELAPSED = 0x88BF
 GL_QUERY_RESULT = 0x8866
@@ -198,13 +199,16 @@ class GLAllocator(Allocator['GLDevice']):
   def _copyin(self, dest:int, src:memoryview):
     if src.nbytes:
       gl = self.dev.gl
+      # buffer updates must wait for earlier shader writes to this buffer
+      gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT)
       gl.glBindBuffer(GL_SHADER_STORAGE_BUFFER, dest)
       buf = (ctypes.c_char * src.nbytes).from_buffer_copy(src) if src.readonly else from_mv(src)
       gl.glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, src.nbytes, buf)
   def _copyout(self, dest:memoryview, src:int):
     if dest.nbytes:
       gl = self.dev.gl
-      self.dev.synchronize()
+      # SSBO writes are incoherent, glGetBufferSubData only sees them after this barrier. it blocks until the data is ready
+      gl.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT)
       gl.glBindBuffer(GL_SHADER_STORAGE_BUFFER, src)
       gl.glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, dest.nbytes, from_mv(dest))
   def _free(self, storage:BufferStorage, options:BufferSpec):
