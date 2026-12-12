@@ -51,6 +51,15 @@ def ansipad(s:str, w:int): return s+' '*max(w-ansilen(s), 0)
 def make_tuple(x:int|Sequence[int], cnt:int) -> tuple[int, ...]: return (x,)*cnt if isinstance(x, int) else tuple(x)
 def to_tuple(x:T|tuple[T, ...]) -> tuple[T, ...]: return x if isinstance(x, tuple) else (x,)
 def is_disk_device(device:str|tuple[str, ...]) -> bool: return any(d.split(":", 1)[0].upper() in ("DISK", "NVME") for d in to_tuple(device))
+# devices whose buffers can't be views at an offset into another buffer, so views get copied and storage isn't planned into one arena
+# WEBGPU requires that minUniformBufferOffsetAlignment be at least 32 bytes: https://gpuweb.github.io/gpuweb/#adapter-capability-guarantees
+# CL 1.1 provides the clCreateSubBuffer API, but at the time of writing, relevant CL runtimes (rusticl, adreno, nvidia, amd) do not provide
+# reasonable values for CL_DEVICE_MEM_BASE_ADDR_ALIGN. cl_ext_buffer_device_address could potentially help, but this extension is not provided
+# by relevant CL runtimes at time of writing.
+# GL and VK bind each buffer as its own SSBO and have no offset support in their allocators.
+NO_VIEW_DEVICES = frozenset(("CL", "WEBGPU", "GL", "VK"))
+def supports_buffer_views(device:str|tuple[str, ...]) -> bool:
+  return all(d.split(":", 1)[0].upper() not in NO_VIEW_DEVICES for d in to_tuple(device))
 @functools.cache
 def canonicalize_device_name(device:str) -> str: return re.sub(r":0$", "", (d:=device.split(":", 1)[0].upper()) + device[len(d):])
 def canonicalize_device(device:str|tuple|list|None) -> str|tuple[str, ...]:

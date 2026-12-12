@@ -1,5 +1,5 @@
 from collections import defaultdict
-from tinygrad.helpers import NO_MEMORY_PLANNER, DEBUG, round_up, to_tuple
+from tinygrad.helpers import NO_MEMORY_PLANNER, DEBUG, round_up, is_disk_device, supports_buffer_views
 from tinygrad.uop.ops import UOp, Ops, GroupOp
 from tinygrad.dtype import dtypes
 from tinygrad.runtime.support.memory import TLSFAllocator
@@ -11,9 +11,8 @@ def _collect_bufs(u:UOp) -> list[UOp]:
 
 # only unbound storage is planned, anything else is held by someone outside the linear
 def _can_plan(b:UOp) -> bool:
-  # CL and WEBGPU do not support views, see explanation in contiguous_view_offset
-  return b.op is Ops.ALLOC and b.device is not None and all(not d.startswith(("DISK", "NVME", "CL", "WEBGPU", "GL", "VK"))
-                                                          for d in to_tuple(b.device))
+  # planned buffers are views into one arena, see NO_VIEW_DEVICES
+  return b.op is Ops.ALLOC and b.device is not None and not is_disk_device(b.device) and supports_buffer_views(b.device)
 
 LaneKey = tuple[str, int]
 

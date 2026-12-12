@@ -3,6 +3,7 @@ from tinygrad import Device, dtypes, Tensor
 from tinygrad.device import Buffer
 from tinygrad.helpers import Context, DEV
 from test.helpers import needs_devices
+from tinygrad.helpers import supports_buffer_views
 
 class TestBuffer(unittest.TestCase):
   def test_host_view(self):
@@ -45,7 +46,7 @@ class TestBuffer(unittest.TestCase):
         b.deallocate()
         self.assertEqual(b._buf is buf, opaque is None)
 
-@unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
+@unittest.skipUnless(supports_buffer_views(Device.DEFAULT), "subbuffer not supported")
 class TestSubBuffer(unittest.TestCase):
   def setUp(self):
     self.buf = Buffer(Device.DEFAULT, 10, initial_value=bytes(range(10)))

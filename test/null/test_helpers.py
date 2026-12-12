@@ -3,7 +3,7 @@ from tinygrad import Variable
 from tinygrad.helpers import Context, ContextVar, argfix, colored, word_wrap, mv_address, count, all_same
 from tinygrad.tensor import is_numpy_ndarray
 from tinygrad.helpers import merge_dicts, strip_parens, prod, round_up, fetch, fully_flatten, from_mv, to_mv, time_to_str, cdiv, cmod, getbits
-from tinygrad.helpers import ceildiv, ansistrip, get_shape, polyN, disable_gc
+from tinygrad.helpers import ceildiv, ansistrip, get_shape, polyN, disable_gc, supports_buffer_views
 from tinygrad.tensor import Tensor
 import numpy as np
 
@@ -393,6 +393,14 @@ class TestDisableGC(unittest.TestCase):
       self.assertEqual(gc.isenabled(), was_enabled)
     finally:
       (gc.enable if was_enabled else gc.disable)()
+
+class TestSupportsBufferViews(unittest.TestCase):
+  def test_devices(self):
+    for d in ("AMD", "NV:1", "CPU", "METAL", "NULL"): self.assertTrue(supports_buffer_views(d), d)
+    for d in ("CL", "CL:1", "WEBGPU", "GL", "VK:1", "vk"): self.assertFalse(supports_buffer_views(d), d)
+  def test_multi(self):
+    self.assertTrue(supports_buffer_views(("AMD", "AMD:1")))
+    self.assertFalse(supports_buffer_views(("AMD", "VK")))
 
 if __name__ == '__main__':
   unittest.main()

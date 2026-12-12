@@ -4,6 +4,7 @@ from tinygrad.dtype import AddrSpace, dtypes
 from tinygrad.uop.ops import KernelInfo
 from test.helpers import assert_kernel_count
 from test.runtime.test_custom_kernel import custom_add_one_kernel
+from tinygrad.helpers import supports_buffer_views
 
 # a gated index pushed through movement ops keeps gating the access
 class TestGatedIndexMovement(unittest.TestCase):
@@ -100,7 +101,7 @@ class TestGatedIndexMovement(unittest.TestCase):
     self.assertEqual(Tensor.custom_kernel(Tensor.empty(3, 2), a, fxn=kernel)[0].tolist(), [[1., 5.], [0., 5.], [0., 5.]])
 
 # an invalid view has no contiguous offset
-@unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL"}, "subbuffer not supported")
+@unittest.skipUnless(supports_buffer_views(Device.DEFAULT), "subbuffer not supported")
 class TestContiguousViewOffsetInvalid(unittest.TestCase):
   def test_expand_shrink_invalid(self): self.assertIsNone(UOp.empty(1,4).expand(2,4).pad(((0,1),(0,0)))[2].contiguous_view_offset())
   def test_scalar_expand_shrink_invalid(self): self.assertIsNone(UOp.empty(1).expand(2).pad(((0,1),))[2:3].contiguous_view_offset())

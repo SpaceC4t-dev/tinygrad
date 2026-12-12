@@ -7,6 +7,7 @@ from tinygrad.nn.state import get_parameters, get_state_dict
 from tinygrad.codegen.compile import lower_and_compile, pm_beam
 from test.helpers import needs_devices, check_schedule, assert_kernel_count, KernelCountException, run_schedule
 from hypothesis import given, strategies as strat, settings
+from tinygrad.helpers import supports_buffer_views
 
 settings.register_profile("my_profile", max_examples=getenv("TEST_MAX_EXAMPLES", 200), deadline=None, derandomize=getenv("DERANDOMIZE_CI", False))
 settings.load_profile("my_profile")
@@ -759,7 +760,7 @@ class TestMultiBufferView(unittest.TestCase):
     b_ref = view_fn(a_ref)
     b_multi = view_fn(a_multi).contiguous()
     linear, externs = b_multi.linear_with_externs()
-    if all(not d.startswith(("WEBGPU", "CL", "GL", "VK")) for d in b_multi.device):
+    if supports_buffer_views(b_multi.device):
       compiled = [call for call in linear.src if call.src[0].op is Ops.SINK]
       if len(compiled) != 0: raise KernelCountException(0, len(compiled))
     run_schedule(linear, externs)
@@ -786,7 +787,7 @@ class TestMultiBufferView(unittest.TestCase):
     a = Tensor.arange(8*12).reshape(8, 12).clone().shard(devices_4, axis=1).realize()
     out = a[5].contiguous()
     linear, externs = out.linear_with_externs()
-    if all(not d.startswith(("WEBGPU", "CL", "GL", "VK")) for d in out.device):
+    if supports_buffer_views(out.device):
       compiled = [call for call in linear.src if call.src[0].op is Ops.SINK]
       self.assertEqual(len(compiled), 0)
     run_schedule(linear, externs)
@@ -1048,7 +1049,7 @@ class TestTensorOps(unittest.TestCase):
   def test_bitcast(self):
     helper_test_shard_op([(256,), (256,)], lambda x: x.bitcast(dtypes.int))
 
-  @unittest.skipIf(Device.DEFAULT in {"WEBGPU", "CL", "GL", "VK"}, "no views")
+  @unittest.skipUnless(supports_buffer_views(Device.DEFAULT), "no views")
   def test_bitcast_assign(self):
     t = Tensor([0, 0, 0, 0], dtype=dtypes.int32).shard(devices_2, axis=0).contiguous().realize()
     t.bitcast(dtypes.uint32).assign(Tensor([1, 2, 3, 4], dtype=dtypes.uint32).shard(devices_2, axis=0))
